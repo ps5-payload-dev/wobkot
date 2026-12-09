@@ -1,5 +1,15 @@
 const MAIN_CORE = 9;
 
+const ELFLDR_PORT = 9021;
+const ELFLDR_HOST = 0x0100007f; // 127.0.0.1
+const SO_NOSIGPIPE = 0x800;
+
+const ELFLDR_PAYLOADS = [
+  /* example payloads */
+  // 'src/ps5/payloads/ftpsrv-ps5.elf',
+  // 'src/ps5/payloads/websrv-ps5.elf',
+];
+
 const k_proc_pid = 0xbc;
 const k_pipe_sigio = 0xd8;
 const k_filedesc_sizeof = 0x30;
@@ -170,6 +180,105 @@ function resolve_syscall_wrapper() {
   }
 }
 
+/**
+ * Connect to the elfldr socket server, or return -1 while it is not listening.
+ */
+function connect_elfldr() {
+  if (!fn.hasOwnProperty('connect')) {
+    fn.connect = new NativeFunction(0x62, 'number');
+  }
+
+  const fd = fn.socket.invoke(AF_INET, SOCK_STREAM, 0);
+  if (fd === -1) {
+    throw new SyscallError('Unable to create elfldr socket !!');
+  }
+
+  // A closed connection must not raise SIGPIPE in the browser process.
+  const opt = mem.alloc(4);
+  arw.view(opt).setInt32(0, 1, true);
+
+  const opt_ret = fn.setsockopt.invoke(fd, SOL_SOCKET, SO_NOSIGPIPE, opt, 4);
+  mem.free(opt);
+
+  if (opt_ret === -1) {
+    fn.close.invoke(fd);
+    throw new SyscallError(`Unable to set SO_NOSIGPIPE on fd ${fd} !!`);
+  }
+
+  const addr = sockaddr_in.new();
+
+  try {
+    addr.sin_len = sockaddr_in.sizeof;
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0x3d23; // htons(9021)
+    addr.sin_addr = ELFLDR_HOST;
+
+    if (fn.connect.invoke(fd, addr.addr, sockaddr_in.sizeof) === -1) {
+      fn.close.invoke(fd);
+      return -1;
+    }
+  } finally {
+    mem.free(addr.addr);
+  }
+
+  return fd;
+}
+
+async function connect_elfldr_retry() {
+  for (let i = 0; i < 60; i++) {
+    const fd = connect_elfldr();
+
+    if (fd !== -1) {
+      return fd;
+    }
+
+    await sleep(500);
+  }
+
+  throw new Error(`Unable to connect to elfldr on port ${ELFLDR_PORT} !!`);
+}
+
+async function send_payload(src) {
+  const u8 = await load_file(src);
+
+  const fd = await connect_elfldr_retry();
+
+  logger.info(`Sending ${src} to elfldr...`);
+
+  try {
+    const data = u8.buffer.data();
+    let sent = 0;
+
+    while (sent < u8.length) {
+      const n = fn.write.invoke(fd, data.add(sent), u8.length - sent);
+
+      if (n.eq(-1)) {
+        throw new SyscallError(`Unable to send ${src} !!`);
+      }
+
+      if (n.eq(0)) {
+        throw new Error(`elfldr closed the connection while sending ${src} !!`);
+      }
+
+      sent += n.i;
+    }
+  } finally {
+    fn.close.invoke(fd);
+  }
+
+  logger.info(`Sent ${src} (${u8.length} bytes) !!`);
+}
+
+async function send_payloads() {
+  for (const src of ELFLDR_PAYLOADS) {
+    try {
+      await send_payload(src);
+    } catch (err) {
+      logger.error(`Failed to send ${src}: ${err.message}`);
+    }
+  }
+}
+
 async function post_jailbreak() {
   await load_script('src/elfldr.js');
 
@@ -235,6 +344,7 @@ async function post_jailbreak() {
   mem.free(pthread_addr_addr);
   mem.free(payload_args);
   mem.free(ret_addr);
+  await send_payloads();
 }
 
 const impl_map = {
